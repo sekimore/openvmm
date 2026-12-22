@@ -2056,6 +2056,19 @@ async fn vm_config_from_command_line(
         }
     }
 
+    if opt.virtio_balloon {
+        let resource: Resource<VirtioDeviceHandle> =
+            virtio_resources::balloon::VirtioBalloonHandle.into_resource();
+        if let Some(pcie_port) = &opt.virtio_balloon_pcie_port {
+            pcie_devices.push(PcieDeviceConfig {
+                port_name: pcie_port.clone(),
+                resource: VirtioPciDeviceHandle(resource).into_resource(),
+            });
+        } else {
+            add_virtio_device(opt.virtio_balloon_bus.clone(), resource, &mut pcie_devices);
+        }
+    }
+
     if opt.virtio_rng {
         let resource: Resource<VirtioDeviceHandle> =
             virtio_resources::rng::VirtioRngHandle.into_resource();

@@ -876,6 +876,19 @@ The openhcl personality requires explicit --hv --vtl2."#
     #[clap(long, value_name = "[pcie_port=PORT:]PATH")]
     pub virtio_pmem: Option<VirtioPmemArgs>,
 
+    /// add a virtio balloon device that returns memory the guest reports
+    /// free to the host (free page reporting)
+    #[clap(long)]
+    pub virtio_balloon: bool,
+
+    /// add the virtio-balloon device under the selected bus (auto | mmio | pci | pcie:port | vpci)
+    #[clap(long, value_name = "BUS", default_value = "auto")]
+    pub virtio_balloon_bus: VirtioBusCli,
+
+    /// attach the virtio-balloon device to the specified PCIe port (overrides --virtio-balloon-bus)
+    #[clap(long, value_name = "PORT", requires("virtio_balloon"))]
+    pub virtio_balloon_pcie_port: Option<String>,
+
     /// add a virtio entropy (RNG) device
     #[clap(long)]
     pub virtio_rng: bool,
