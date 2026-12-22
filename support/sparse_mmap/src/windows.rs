@@ -1172,6 +1172,50 @@ impl SparseMapping {
         }
     }
 
+    /// Hints that the contents of a committed range are no longer needed and
+    /// releases its physical pages where the OS allows, keeping the range
+    /// committed and accessible.
+    ///
+    /// Later reads return either zeros or the previous contents. For the
+    /// current process this uses `DiscardVirtualMemory`; when that fails (for
+    /// example on a view of a section) or the mapping is in another process,
+    /// it falls back to `MEM_RESET`, and for the current process then trims
+    /// the range from the working set with `VirtualUnlock`.
+    pub fn discard(&self, offset: usize, len: usize) -> Result<(), Error> {
+        let _ = self.validate_offset_len(offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let address = self.address.wrapping_add(offset);
+        if self.process.is_none() {
+            // SAFETY: the range lies within this object's reservation, as
+            // validated above. Its memory is only accessed via trycopy or
+            // atomic slices, so its contents may change at any time.
+            if unsafe { Memory::DiscardVirtualMemory(address, len) } == 0 {
+                return Ok(());
+            }
+        }
+        // SAFETY: as above. `MEM_RESET` does not change the protection or
+        // commit state of the range.
+        unsafe {
+            virtual_alloc(
+                self.process.as_ref(),
+                address,
+                len,
+                Memory::MEM_RESET,
+                PAGE_NOACCESS,
+                &mut [],
+            )?;
+        }
+        if self.process.is_none() {
+            // Unlocking pages that are not locked removes them from the
+            // working set; it reports ERROR_NOT_LOCKED, which is expected.
+            // SAFETY: as above; this does not change the range's contents.
+            unsafe { Memory::VirtualUnlock(address, len) };
+        }
+        Ok(())
+    }
+
     /// Commits a range of previously reserved or decommitted memory.
     ///
     /// This is used to recommit pages after [`decommit()`](Self::decommit).
