@@ -54,6 +54,7 @@ use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 // --- Constants ---
@@ -214,6 +215,8 @@ struct TestHarness {
     rx_used_idx: u16,
     tx_avail_idx: u16,
     tx_used_idx: u16,
+    event_avail_idx: u16,
+    event_used_idx: u16,
     // Descriptor index allocators per queue
     next_rx_desc: u16,
     next_tx_desc: u16,
@@ -325,6 +328,8 @@ impl TestHarness {
         self.rx_used_idx = 0;
         self.tx_avail_idx = 0;
         self.tx_used_idx = 0;
+        self.event_avail_idx = 0;
+        self.event_used_idx = 0;
         self.next_rx_desc = 0;
         self.next_tx_desc = 0;
         self.next_data_offset = DATA_BASE;
@@ -405,6 +410,8 @@ impl TestHarness {
             rx_used_idx: 0,
             tx_avail_idx: 0,
             tx_used_idx: 0,
+            event_avail_idx: 0,
+            event_used_idx: 0,
             next_rx_desc: 0,
             next_tx_desc: 0,
             next_data_offset: DATA_BASE,
@@ -585,6 +592,92 @@ impl TestHarness {
         (desc_idx, gpa)
     }
 
+    /// Post a buffer on the event queue for the device to fill. Returns its GPA.
+    fn post_event_buffer(&mut self) -> u64 {
+        let desc_idx = self.event_avail_idx;
+        let gpa = self.alloc_data(size_of::<VsockEvent>() as u32);
+        self.mem.write_at(gpa, &[0xff; 4]).unwrap();
+        let flags = DescriptorFlags::new().with_write(true);
+        write_descriptor(
+            &self.mem,
+            EVENT_DESC_ADDR,
+            desc_idx,
+            gpa,
+            size_of::<VsockEvent>() as u32,
+            flags,
+            0,
+        );
+        make_available(
+            &self.mem,
+            EVENT_AVAIL_ADDR,
+            QUEUE_SIZE,
+            desc_idx,
+            &mut self.event_avail_idx,
+        );
+        self.event_queue_event.signal();
+        gpa
+    }
+
+    /// Wait for the device to fill an event buffer and return the event id.
+    /// Queues started through `start_queue` signal the tx interrupt for events.
+    async fn wait_for_event(&mut self, gpa: u64) -> u32 {
+        let (_, len) = wait_for_used(
+            &self.driver,
+            &self.tx_interrupt_event,
+            &self.mem,
+            EVENT_USED_ADDR,
+            QUEUE_SIZE,
+            &mut self.event_used_idx,
+        )
+        .await;
+        assert_eq!(len as usize, size_of::<VsockEvent>());
+        let mut event = VsockEvent::new_zeroed();
+        self.mem.read_at(gpa, event.as_mut_bytes()).unwrap();
+        event.id
+    }
+
+    /// Read from a host stream that the device closed, expecting end of file.
+    async fn expect_closed(&self, stream: unix_socket::UnixStream) {
+        use futures::AsyncReadExt;
+        let mut stream = PolledSocket::new(&self.driver, stream).unwrap();
+        let mut buf = [0; 16];
+        let n = CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(stream.read(&mut buf))
+            .await
+            .expect("timed out waiting for the host stream to close")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    /// Send data on a new guest connection and check that the host receives it.
+    async fn check_new_connection(
+        &mut self,
+        listener: &mut PolledSocket<UnixListener>,
+        guest_port: u32,
+        host_port: u32,
+    ) {
+        use futures::AsyncReadExt;
+        let stream = self
+            .connect_guest_to_host(listener, guest_port, host_port)
+            .await;
+        let mut stream = PolledSocket::new(&self.driver, stream).unwrap();
+        let data = b"after restore";
+        self.post_tx_packet(
+            &self.guest_header(guest_port, host_port, Operation::RW, data.len() as u32, 0),
+            data,
+        );
+        self.wait_for_tx_used().await;
+        let mut received = vec![0; data.len()];
+        CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(stream.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, data);
+    }
+
     /// Wait for the tx queue to consume a descriptor (used ring entry).
     async fn wait_for_tx_used(&mut self) -> (u16, u32) {
         wait_for_used(
@@ -722,7 +815,7 @@ async fn stop_resume_preserves_queue_cursors_without_replay(
     harness = harness.with_memory_mode(memory_mode);
     let mut listener = harness.create_port_listener(5210);
     harness.enable().await;
-    assert!(!harness.device.supports_save_restore());
+    assert!(harness.device.supports_save_restore());
     let _old_stream = harness
         .connect_guest_to_host(&mut listener, 1024, 5210)
         .await;
@@ -761,10 +854,106 @@ async fn stop_resume_preserves_queue_cursors_without_replay(
         virtio::test_helpers::read_used_idx(&harness.mem, TX_USED_ADDR),
         3
     );
-    assert!(!harness.device.supports_save_restore());
+    assert!(harness.device.supports_save_restore());
     for index in 0..3 {
         harness.device.stop_queue(index).await.unwrap();
     }
+}
+
+#[async_test]
+async fn fresh_start_sends_no_transport_reset(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5212);
+    harness.enable().await;
+    harness.post_event_buffer();
+    // The handshake completing orders the check after the worker's first loop.
+    harness
+        .check_new_connection(&mut listener, 1024, 5212)
+        .await;
+    assert_eq!(
+        virtio::test_helpers::read_used_idx(&harness.mem, EVENT_USED_ADDR),
+        0
+    );
+}
+
+#[async_test]
+async fn resume_resets_guest_transport_when_an_event_buffer_arrives(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5213);
+    harness.enable().await;
+    let old_stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5213)
+        .await;
+    let states = harness.stop_queues().await;
+    harness.expect_closed(old_stream).await;
+    for (index, state) in states.into_iter().enumerate() {
+        harness
+            .start_queue(index as u16, Some(state))
+            .await
+            .unwrap();
+    }
+    // With no event buffer posted, the pending event must not stall rx or tx.
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1025, 5213)
+        .await;
+    assert_eq!(
+        virtio::test_helpers::read_used_idx(&harness.mem, EVENT_USED_ADDR),
+        0
+    );
+    let gpa = harness.post_event_buffer();
+    assert_eq!(
+        harness.wait_for_event(gpa).await,
+        u32::from(crate::spec::Event::TRANSPORT_RESET.0)
+    );
+    // Only one event per resume.
+    harness.post_event_buffer();
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1026, 5213)
+        .await;
+    assert_eq!(
+        virtio::test_helpers::read_used_idx(&harness.mem, EVENT_USED_ADDR),
+        1
+    );
+}
+
+#[async_test]
+async fn restore_into_new_device_resets_guest_transport(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5214);
+    harness.enable().await;
+    let gpa = harness.post_event_buffer();
+    let old_stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5214)
+        .await;
+    let states = harness.stop_queues().await;
+    harness.expect_closed(old_stream).await;
+
+    // A restore builds a new device and starts its queues from the saved
+    // state, as when a snapshot is restored into a new process.
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let host_listener =
+        UnixListener::bind(socket_path(&harness._tmp_dir, "host_listener2.sock")).unwrap();
+    harness.device = VirtioVsockDevice::new(
+        &driver_source,
+        GUEST_CID,
+        socket_path(&harness._tmp_dir, "vsock"),
+        host_listener,
+    )
+    .unwrap();
+    assert!(harness.device.supports_save_restore());
+    for (index, state) in states.into_iter().enumerate() {
+        harness
+            .start_queue(index as u16, Some(state))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        harness.wait_for_event(gpa).await,
+        u32::from(crate::spec::Event::TRANSPORT_RESET.0)
+    );
+    harness
+        .check_new_connection(&mut listener, 1025, 5214)
+        .await;
 }
 
 #[async_test]
@@ -911,7 +1100,7 @@ async fn malformed_tx_keeps_independent_connection_and_queues(
             .unwrap()
             .unwrap();
         assert_eq!(received, data);
-        assert!(!harness.device.supports_save_restore());
+        assert!(harness.device.supports_save_restore());
         for index in 0..3 {
             harness.device.stop_queue(index).await.unwrap();
         }
@@ -958,7 +1147,7 @@ async fn rx_packet_error_closes_only_affected_connection(driver: DefaultDriver) 
         good.write_all(b"unaffected").await.unwrap();
         assert_eq!(harness.wait_for_rx_used().await.1, HDR_SIZE + 10);
         assert_eq!(harness.read_rx_data(gpa, 10), b"unaffected");
-        assert!(!harness.device.supports_save_restore());
+        assert!(harness.device.supports_save_restore());
         for index in 0..3 {
             harness.device.stop_queue(index).await.unwrap();
         }
@@ -1022,7 +1211,7 @@ async fn nonlockable_reset_closes_socket_with_readiness_pending(driver: DefaultD
 
     let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap())
         .with_memory_mode(TestMemoryMode::NonLockable);
-    assert!(!harness.device.supports_save_restore());
+    assert!(harness.device.supports_save_restore());
     let mut listener = harness.create_port_listener(5203);
     harness.enable().await;
     let stream = harness
