@@ -702,6 +702,57 @@ mod tests {
     }
 
     #[test]
+    fn test_discard_keeps_range_accessible() {
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(4 * page_size).unwrap();
+        mapping.alloc(0, 4 * page_size).unwrap();
+        mapping.fill_at(0, 0xab, 4 * page_size).unwrap();
+
+        mapping.discard(page_size, 2 * page_size).unwrap();
+
+        // The discarded pages can be read and written again.
+        let mut buf = vec![0u8; page_size];
+        mapping.read_at(page_size, &mut buf).unwrap();
+        #[cfg(unix)]
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "discarded page should be zeros"
+        );
+        mapping.write_volatile(page_size, &0x12u8).unwrap();
+        assert_eq!(mapping.read_plain::<u8>(page_size).unwrap(), 0x12);
+        // Neighbouring pages keep their data.
+        assert_eq!(mapping.read_plain::<u8>(0).unwrap(), 0xab);
+        assert_eq!(mapping.read_plain::<u8>(3 * page_size).unwrap(), 0xab);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_discard_releases_shared_memory() {
+        use std::os::fd::AsFd;
+
+        fn allocated(file: &Mappable) -> u64 {
+            let fd = file.as_fd().try_clone_to_owned().unwrap();
+            let file = std::fs::File::from(fd);
+            std::os::unix::fs::MetadataExt::blocks(&file.metadata().unwrap()) * 512
+        }
+
+        let page_size = SparseMapping::page_size();
+        let len = 16 * page_size;
+        let shmem = alloc_shared_memory(len, "discard").unwrap();
+        let mapping = SparseMapping::new(len).unwrap();
+        mapping.map_file(0, len, &shmem, 0, true).unwrap();
+        mapping.fill_at(0, 0xcd, len).unwrap();
+        let before = allocated(&shmem);
+        assert!(before >= len as u64);
+
+        mapping.discard(0, 8 * page_size).unwrap();
+
+        assert!(allocated(&shmem) <= before - 8 * page_size as u64);
+        assert_eq!(mapping.read_plain::<u8>(0).unwrap(), 0);
+        assert_eq!(mapping.read_plain::<u8>(8 * page_size).unwrap(), 0xcd);
+    }
+
+    #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
         let mapping = SparseMapping::new(4 * page_size).unwrap();

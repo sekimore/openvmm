@@ -1239,6 +1239,56 @@ mod tests {
             if cause.to_string().contains("RAM reclaim is VM-wide")));
     }
 
+    /// Discarding guest RAM keeps it accessible, releases shared backing
+    /// pages, and leaves neighbouring pages alone.
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn test_discard_releases_shared_and_private_ram() {
+        use std::os::fd::AsFd;
+
+        fn allocated(file: &sparse_mmap::Mappable) -> u64 {
+            let file = std::fs::File::from(file.as_fd().try_clone_to_owned().unwrap());
+            std::os::unix::fs::MetadataExt::blocks(&file.metadata().unwrap()) * 512
+        }
+
+        let page = SparseMapping::page_size() as u64;
+        let size = 16 * page;
+        let shared = sparse_mmap::alloc_shared_memory(size as usize, "discard").unwrap();
+        let shared_view = shared.try_clone().unwrap();
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(0..size)])
+                    .existing_mappable(shared.into()),
+            )
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(size..2 * size)]).private_memory(true),
+            )
+            .build(2 * size)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        memory.fill_at(0, 0xcd, 2 * size as usize).unwrap();
+        let before = allocated(&shared_view);
+
+        assert!(memory.discard(4 * page, 8 * page).unwrap());
+        assert!(memory.discard(size, 8 * page).unwrap());
+
+        assert!(allocated(&shared_view) <= before - 8 * page);
+        for (gpa, expected) in [
+            (3 * page, 0xcd),
+            (4 * page, 0),
+            (11 * page, 0),
+            (12 * page, 0xcd),
+            (size, 0),
+            (size + 8 * page, 0xcd),
+        ] {
+            assert_eq!(memory.read_plain::<u8>(gpa).unwrap(), expected, "{gpa:#x}");
+        }
+        memory.write_at(4 * page, &[1]).unwrap();
+        assert_eq!(memory.read_plain::<u8>(4 * page).unwrap(), 1);
+        assert!(memory.discard(page / 2, page).is_err());
+    }
+
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,
     /// keeps the guest's writes private, and is never exported.
     #[async_test]

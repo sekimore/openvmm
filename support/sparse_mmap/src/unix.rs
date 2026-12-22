@@ -432,6 +432,34 @@ impl SparseMapping {
         Ok(())
     }
 
+    /// Hints that the contents of a range are no longer needed and releases
+    /// the memory backing it, keeping the range mapped and accessible.
+    ///
+    /// Later reads return zeros, or for private file mappings the file's
+    /// contents. For shared mappings (such as memfd-backed guest RAM) this
+    /// frees the backing pages with `MADV_REMOVE` where supported; otherwise,
+    /// and for private mappings, it uses `MADV_DONTNEED`.
+    pub fn discard(&self, offset: usize, len: usize) -> Result<(), Error> {
+        let _ = self.validate_offset_len(offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: the range is within this object's reservation, as validated
+        // above. Discarding its contents is permitted since it is only
+        // accessed via trycopy or atomic slices.
+        unsafe {
+            let addr = self.address.add(offset);
+            #[cfg(target_os = "linux")]
+            if libc::madvise(addr, len, libc::MADV_REMOVE) == 0 {
+                return Ok(());
+            }
+            if libc::madvise(addr, len, libc::MADV_DONTNEED) < 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Marks a range as eligible for Transparent Huge Pages.
     ///
     /// This calls `madvise(MADV_HUGEPAGE)` so that khugepaged can collapse

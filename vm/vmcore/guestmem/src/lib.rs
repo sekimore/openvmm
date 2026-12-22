@@ -60,6 +60,10 @@ struct NotLockable;
 struct NoFallback;
 
 #[derive(Debug, Error)]
+#[error("discard range is not page aligned")]
+struct UnalignedDiscard;
+
+#[derive(Debug, Error)]
 #[error("the specified page is not mapped")]
 struct NotMapped;
 
@@ -270,6 +274,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
         self.0.expose_va(address, len)
+    }
+
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        self.0.discard(address, len)
     }
 
     fn base_iova(&self) -> Option<u64> {
@@ -612,6 +620,21 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
         Ok(())
     }
 
+    /// Hints that the contents of a page-aligned range are no longer needed,
+    /// so the host may release the memory backing it.
+    ///
+    /// The range stays accessible. Later reads return either zeros or the
+    /// previous contents; callers must not depend on which. Use this only for
+    /// memory whose contents the guest has given up, such as pages reported
+    /// free by a balloon driver.
+    ///
+    /// Returns `false` if the backing does not support discarding, in which
+    /// case nothing changed.
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        let _ = (address, len);
+        Ok(false)
+    }
+
     /// Returns the base IO virtual address for the mapping.
     ///
     /// This is the base address that should be used for DMA from a user-mode
@@ -735,6 +758,8 @@ trait DynGuestMemoryAccess: 'static + Send + Sync + Any {
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError>;
 
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError>;
+
     fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError>;
 
     fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError>;
@@ -809,6 +834,10 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
         self.expose_va(address, len)
+    }
+
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        self.discard(address, len)
     }
 
     fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
@@ -937,6 +966,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
         self.as_ref().expose_va(address, len)
+    }
+
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        self.as_ref().discard(address, len)
     }
 
     fn base_iova(&self) -> Option<u64> {
@@ -1155,6 +1188,11 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         self.base.imp.expose_va(address, len)
     }
 
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        let address = self.adjust_range(address, len)?;
+        self.base.imp.discard(address, len)
+    }
+
     fn base_iova(&self) -> Option<u64> {
         let region = &self.base.regions[self.region];
         Some(region.base_iova? + (self.offset & self.base.region_def.region_mask))
@@ -1308,6 +1346,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
         let (region, offset_in_region) = self.region(address, len)?;
         region.expose_va(offset_in_region, len)
+    }
+
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        let (region, offset_in_region) = self.region(address, len)?;
+        region.discard(offset_in_region, len)
     }
 
     fn page_fault(
@@ -1849,6 +1892,24 @@ impl GuestMemory {
     pub fn iova(&self, gpa: u64) -> Option<u64> {
         let (region, offset, _) = self.inner.region(gpa, 1).ok()?;
         Some(region.base_iova? + offset)
+    }
+
+    /// Hints that the contents of the page-aligned range `gpa..gpa + len` are
+    /// no longer needed, so the host may release the memory backing it. See
+    /// [`GuestMemoryAccess::discard`].
+    ///
+    /// Returns `Ok(false)` if the backing does not support discarding.
+    pub fn discard(&self, gpa: u64, len: u64) -> Result<bool, GuestMemoryError> {
+        self.with_op(Some((gpa, len)), GuestMemoryOperation::Discard, || {
+            if !gpa.is_multiple_of(PAGE_SIZE64) || !len.is_multiple_of(PAGE_SIZE64) {
+                return Err(GuestMemoryBackingError::other(gpa, UnalignedDiscard));
+            }
+            if len == 0 {
+                return Ok(true);
+            }
+            self.inner.region(gpa, len)?;
+            self.inner.imp.discard(gpa, len)
+        })
     }
 
     /// Returns a sharing object if this memory supports

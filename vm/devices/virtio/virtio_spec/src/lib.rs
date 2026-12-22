@@ -118,6 +118,7 @@ open_enum::open_enum! {
         BLK = 2,
         CONSOLE = 3,
         RNG = 4,
+        BALLOON = 5,
         P9 = 9,
         RTC = 17,
         VSOCK = 19,

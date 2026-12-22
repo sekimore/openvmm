@@ -1453,6 +1453,42 @@ unsafe impl GuestMemoryAccess for VaMapper {
         self.inner.mappings.release(gpns);
     }
 
+    fn discard(&self, address: u64, len: u64) -> Result<bool, GuestMemoryBackingError> {
+        let Some(end) = address.checked_add(len) else {
+            return Ok(false);
+        };
+        let range = MemoryRange::new(address..end);
+        let mappings = self.inner.mappings.read();
+        let first = mappings
+            .views
+            .partition_point(|(view, _)| view.end() <= address);
+        let mut discarded = false;
+        for (view, props) in &mappings.views[first..] {
+            if view.start() >= end {
+                break;
+            }
+            let part = view.intersection(&range);
+            // Only writable RAM whose pages can be released one by one; leave
+            // hugetlb views and dynamic RAM that is not fully plugged alone.
+            if part.is_empty()
+                || !props.writable
+                || props.hugetlb
+                || props
+                    .ram
+                    .as_ref()
+                    .is_some_and(|ram| !ram.bits(part.start(), part.end()).all())
+            {
+                continue;
+            }
+            self.inner
+                .mapping
+                .discard(part.start() as usize, part.len() as usize)
+                .map_err(|err| GuestMemoryBackingError::other(part.start(), err))?;
+            discarded = true;
+        }
+        Ok(discarded)
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         // No one should be using this as a GuestMemoryAccess for remote
         // mappings, but it's convenient to have the same type for both local
