@@ -149,6 +149,20 @@ pub mod rng {
     }
 }
 
+pub mod balloon {
+    use mesh::MeshPayload;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::VirtioDeviceHandle;
+
+    /// A virtio balloon device with free page reporting.
+    #[derive(MeshPayload)]
+    pub struct VirtioBalloonHandle;
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioBalloonHandle {
+        const ID: &'static str = "virtio-balloon";
+    }
+}
+
 pub mod rtc {
     use mesh::MeshPayload;
     use vm_resource::ResourceId;

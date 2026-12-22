@@ -104,6 +104,7 @@ vm_resource::register_static_resolvers! {
     virtio_net::resolver::VirtioNetResolver,
     virtio_mem::resolver::VirtioMemResolver,
     virtio_pmem::resolver::VirtioPmemResolver,
+    virtio_balloon::resolver::VirtioBalloonResolver,
     virtio_rng::resolver::VirtioRngResolver,
     virtio_rtc::resolver::VirtioRtcResolver,
     #[cfg(target_os = "linux")]

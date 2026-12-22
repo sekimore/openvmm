@@ -6551,6 +6551,7 @@ dependencies = [
  "virt_mshv",
  "virt_whp",
  "virtio",
+ "virtio_balloon",
  "virtio_blk",
  "virtio_console",
  "virtio_mem",
@@ -10606,6 +10607,29 @@ dependencies = [
  "tracelimit",
  "virtio_resources",
  "virtio_spec",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
+]
+
+[[package]]
+name = "virtio_balloon"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "guestmem",
+ "inspect",
+ "inspect_counters",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "task_control",
+ "test_with_tracing",
+ "tracelimit",
+ "tracing",
+ "virtio",
+ "virtio_resources",
  "vm_resource",
  "vmcore",
  "zerocopy",

@@ -137,6 +137,7 @@ fn virtio_class_code(device_id: VirtioDeviceType) -> (ClassCode, Subclass) {
         // These device types have no well-established class code; report a
         // generic base system peripheral.
         VirtioDeviceType::RNG
+        | VirtioDeviceType::BALLOON
         | VirtioDeviceType::P9
         | VirtioDeviceType::VSOCK
         | VirtioDeviceType::FS

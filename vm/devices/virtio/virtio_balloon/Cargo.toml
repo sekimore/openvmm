@@ -1,0 +1,33 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "virtio_balloon"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+virtio.workspace = true
+virtio_resources.workspace = true
+
+guestmem.workspace = true
+vmcore.workspace = true
+vm_resource.workspace = true
+task_control.workspace = true
+
+anyhow.workspace = true
+futures.workspace = true
+inspect.workspace = true
+inspect_counters.workspace = true
+pal_async.workspace = true
+tracelimit.workspace = true
+tracing.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+pal_event.workspace = true
+parking_lot.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true
