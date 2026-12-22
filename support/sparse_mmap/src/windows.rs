@@ -1180,7 +1180,10 @@ impl SparseMapping {
     /// current process this uses `DiscardVirtualMemory`; when that fails (for
     /// example on a view of a section) or the mapping is in another process,
     /// it falls back to `MEM_RESET`, and for the current process then trims
-    /// the range from the working set with `VirtualUnlock`.
+    /// the range from the working set with `VirtualUnlock`. `MEM_RESET` is not
+    /// allowed on views of data files; there the pages are only trimmed from
+    /// the working set, so they are written back to the file and freed by the
+    /// memory manager rather than dropped.
     pub fn discard(&self, offset: usize, len: usize) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
         if len == 0 {
@@ -1197,7 +1200,7 @@ impl SparseMapping {
         }
         // SAFETY: as above. `MEM_RESET` does not change the protection or
         // commit state of the range.
-        unsafe {
+        let reset = unsafe {
             virtual_alloc(
                 self.process.as_ref(),
                 address,
@@ -1205,14 +1208,15 @@ impl SparseMapping {
                 Memory::MEM_RESET,
                 PAGE_NOACCESS,
                 &mut [],
-            )?;
+            )
+        };
+        if self.process.is_some() {
+            return reset.map(drop);
         }
-        if self.process.is_none() {
-            // Unlocking pages that are not locked removes them from the
-            // working set; it reports ERROR_NOT_LOCKED, which is expected.
-            // SAFETY: as above; this does not change the range's contents.
-            unsafe { Memory::VirtualUnlock(address, len) };
-        }
+        // Unlocking pages that are not locked removes them from the working
+        // set; it reports ERROR_NOT_LOCKED, which is expected.
+        // SAFETY: as above; this does not change the range's contents.
+        unsafe { Memory::VirtualUnlock(address, len) };
         Ok(())
     }
 
