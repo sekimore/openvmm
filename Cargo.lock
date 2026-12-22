@@ -10625,7 +10625,6 @@ dependencies = [
  "pal_event",
  "parking_lot",
  "task_control",
- "test_with_tracing",
  "tracelimit",
  "tracing",
  "virtio",

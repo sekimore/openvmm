@@ -439,10 +439,10 @@ impl SparseMapping {
     /// contents. For shared mappings (such as memfd-backed guest RAM) this
     /// frees the backing pages with `MADV_REMOVE` where supported; otherwise,
     /// and for private mappings, it uses `MADV_DONTNEED`.
-    pub fn discard(&self, offset: usize, len: usize) -> Result<(), Error> {
+    pub fn discard(&self, offset: usize, len: usize) -> Result<crate::DiscardOutcome, Error> {
         let _ = self.validate_offset_len(offset, len)?;
         if len == 0 {
-            return Ok(());
+            return Ok(crate::DiscardOutcome::Released);
         }
         // SAFETY: the range is within this object's reservation, as validated
         // above. Discarding its contents is permitted since it is only
@@ -451,13 +451,13 @@ impl SparseMapping {
             let addr = self.address.add(offset);
             #[cfg(target_os = "linux")]
             if libc::madvise(addr, len, libc::MADV_REMOVE) == 0 {
-                return Ok(());
+                return Ok(crate::DiscardOutcome::Released);
             }
             if libc::madvise(addr, len, libc::MADV_DONTNEED) < 0 {
                 return Err(Error::last_os_error());
             }
         }
-        Ok(())
+        Ok(crate::DiscardOutcome::Released)
     }
 
     /// Marks a range as eligible for Transparent Huge Pages.

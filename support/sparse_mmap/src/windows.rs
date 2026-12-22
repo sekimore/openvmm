@@ -1184,10 +1184,10 @@ impl SparseMapping {
     /// allowed on views of data files; there the pages are only trimmed from
     /// the working set, so they are written back to the file and freed by the
     /// memory manager rather than dropped.
-    pub fn discard(&self, offset: usize, len: usize) -> Result<(), Error> {
+    pub fn discard(&self, offset: usize, len: usize) -> Result<crate::DiscardOutcome, Error> {
         let _ = self.validate_offset_len(offset, len)?;
         if len == 0 {
-            return Ok(());
+            return Ok(crate::DiscardOutcome::Released);
         }
         let address = self.address.wrapping_add(offset);
         if self.process.is_none() {
@@ -1195,7 +1195,7 @@ impl SparseMapping {
             // validated above. Its memory is only accessed via trycopy or
             // atomic slices, so its contents may change at any time.
             if unsafe { Memory::DiscardVirtualMemory(address, len) } == 0 {
-                return Ok(());
+                return Ok(crate::DiscardOutcome::Released);
             }
         }
         // SAFETY: as above. `MEM_RESET` does not change the protection or
@@ -1211,13 +1211,17 @@ impl SparseMapping {
             )
         };
         if self.process.is_some() {
-            return reset.map(drop);
+            return reset.map(|_| crate::DiscardOutcome::Reset);
         }
         // Unlocking pages that are not locked removes them from the working
         // set; it reports ERROR_NOT_LOCKED, which is expected.
         // SAFETY: as above; this does not change the range's contents.
         unsafe { Memory::VirtualUnlock(address, len) };
-        Ok(())
+        Ok(if reset.is_ok() {
+            crate::DiscardOutcome::Reset
+        } else {
+            crate::DiscardOutcome::Trimmed
+        })
     }
 
     /// Commits a range of previously reserved or decommitted memory.

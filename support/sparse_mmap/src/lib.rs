@@ -40,6 +40,20 @@ pub use sys::new_mappable_from_file;
 
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
+
+/// How [`SparseMapping::discard`] released a range.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DiscardOutcome {
+    /// The backing pages were released (`MADV_REMOVE`, `MADV_DONTNEED`, or
+    /// `DiscardVirtualMemory`).
+    Released,
+    /// The pages were marked as not needed (`MEM_RESET`); the OS frees them
+    /// without writing them back.
+    Reset,
+    /// The pages were only trimmed from the working set; the OS writes them
+    /// back before freeing them.
+    Trimmed,
+}
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;

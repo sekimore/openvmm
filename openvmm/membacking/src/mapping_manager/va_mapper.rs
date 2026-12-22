@@ -176,6 +176,20 @@ struct FaultStats {
     guest_faults: SharedCounter,
 }
 
+/// Logs the first discard of each kind, so a host's behavior shows in the log
+/// without a line per range.
+fn log_first_discard(outcome: sparse_mmap::DiscardOutcome) {
+    static LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    let index = match outcome {
+        sparse_mmap::DiscardOutcome::Released => 0,
+        sparse_mmap::DiscardOutcome::Reset => 1,
+        sparse_mmap::DiscardOutcome::Trimmed => 2,
+    };
+    if !LOGGED[index].swap(true, Ordering::Relaxed) {
+        tracing::info!(?outcome, "first guest memory discard of this kind");
+    }
+}
+
 /// A virtual address space mapper for guest memory.
 ///
 /// Maintains a reserved VA range and maps file-backed or anonymous memory
@@ -1480,10 +1494,12 @@ unsafe impl GuestMemoryAccess for VaMapper {
             {
                 continue;
             }
-            self.inner
+            let outcome = self
+                .inner
                 .mapping
                 .discard(part.start() as usize, part.len() as usize)
                 .map_err(|err| GuestMemoryBackingError::other(part.start(), err))?;
+            log_first_discard(outcome);
             discarded = true;
         }
         Ok(discarded)
