@@ -1916,6 +1916,7 @@ dependencies = [
  "guestmem",
  "guid",
  "inspect",
+ "pal",
  "pal_async",
  "scsi_buffers",
  "storage_tests",

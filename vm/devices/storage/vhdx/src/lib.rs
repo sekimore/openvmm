@@ -203,6 +203,21 @@ pub trait AsyncFile: Send + Sync {
     /// Set (truncate or extend) the file to the given size in bytes.
     fn set_file_size(&self, size: u64) -> impl Future<Output = Result<(), std::io::Error>> + Send;
 
+    /// Hint that a byte range of the file holds no data, so the
+    /// implementation may return its storage to the file system (for
+    /// example, by punching a hole).
+    ///
+    /// The contents of the range are unspecified afterwards; callers must
+    /// not rely on them. The default implementation does nothing.
+    fn deallocate_range(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<(), std::io::Error>> + Send {
+        let _ = (offset, len);
+        std::future::ready(Ok(()))
+    }
+
     /// Zero a byte range of the file.
     ///
     /// Implementations may use platform-specific APIs (e.g., `fallocate`

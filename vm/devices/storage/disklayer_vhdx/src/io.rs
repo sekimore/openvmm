@@ -147,6 +147,27 @@ impl AsyncFile for BlockingFile {
         let file = self.file.clone();
         blocking::unblock(move || file.set_len(size)).await
     }
+
+    async fn deallocate_range(&self, offset: u64, len: u64) -> Result<(), io::Error> {
+        cfg_select! {
+            target_os = "linux" => {
+                let file = self.file.clone();
+                match blocking::unblock(move || pal::unix::fs::punch_hole(&file, offset, len))
+                    .await
+                {
+                    // The file system cannot punch holes; keep the space.
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+                    r => r,
+                }
+            }
+            _ => {
+                // Windows would need the file to be sparse first, so keep
+                // the space.
+                let _ = (offset, len);
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
