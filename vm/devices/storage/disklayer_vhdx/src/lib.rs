@@ -759,7 +759,7 @@ mod tests {
         disk.sync_cache().await.unwrap();
         let after = allocated();
         // Skip the space check on file systems that cannot punch holes.
-        let probe = std::fs::File::open(&path).unwrap();
+        let probe = std::fs::File::options().write(true).open(&path).unwrap();
         if pal::unix::fs::punch_hole(&probe, probe.metadata().unwrap().len(), 1)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::Unsupported)
         {

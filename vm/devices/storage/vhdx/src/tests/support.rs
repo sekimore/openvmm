@@ -754,6 +754,21 @@ impl AsyncFile for CrashTestFile {
         inner.durable.resize(size as usize, 0);
         Ok(())
     }
+
+    /// Zeroes the range in both states: a punched hole may become durable
+    /// before the next flush.
+    async fn deallocate_range(&self, offset: u64, len: u64) -> Result<(), std::io::Error> {
+        let mut inner = self.inner.lock();
+        let CrashTestFileInner {
+            durable, volatile, ..
+        } = &mut *inner;
+        for data in [durable, volatile] {
+            let end = ((offset + len) as usize).min(data.len());
+            let start = (offset as usize).min(end);
+            data[start..end].fill(0);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
