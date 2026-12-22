@@ -152,6 +152,60 @@ async fn trim_full_block_zero(driver: DefaultDriver) {
     assert!(!block_has_file_offset(&vhdx, 0));
 }
 
+/// Space released by a trim is deallocated in the file, but only once the
+/// BAT change is durable.
+#[async_test]
+async fn trim_zero_deallocates_space_after_flush(driver: DefaultDriver) {
+    let vhdx = create_and_write_block(format::GB1, 1, &driver).await;
+    let block_size = vhdx.block_size() as u64;
+    let file_offset = vhdx.bat.get_block_mapping(1).file_megabyte() as u64 * MB1;
+    assert_ne!(file_offset, 0);
+
+    vhdx.trim(TrimRequest::new(TrimMode::Zero, block_size, block_size))
+        .await
+        .unwrap();
+    assert_eq!(vhdx.file.deallocated_ranges(), []);
+
+    vhdx.flush().await.unwrap();
+    assert_eq!(vhdx.file.deallocated_ranges(), [(file_offset, block_size)]);
+
+    // The space can be reused afterwards.
+    let mut ranges = Vec::new();
+    let guard = vhdx
+        .resolve_write(0, block_size as u32, &mut ranges)
+        .await
+        .unwrap();
+    write_ranges(&vhdx, &ranges, 0xBB).await;
+    guard.complete().await.unwrap();
+    vhdx.flush().await.unwrap();
+    assert_block_state(&vhdx, 0, BatEntryState::FullyPresent);
+    let mut buf = vec![0; block_size as usize];
+    vhdx.file
+        .read_at(
+            vhdx.bat.get_block_mapping(0).file_megabyte() as u64 * MB1,
+            &mut buf,
+        )
+        .await
+        .unwrap();
+    assert!(buf.iter().all(|&b| b == 0xBB));
+}
+
+/// Soft-anchored space keeps its contents and is not deallocated.
+#[async_test]
+async fn trim_file_space_does_not_deallocate(driver: DefaultDriver) {
+    let vhdx = create_and_write_block(format::GB1, 0, &driver).await;
+    vhdx.trim(TrimRequest::new(
+        TrimMode::FileSpace,
+        0,
+        vhdx.block_size() as u64,
+    ))
+    .await
+    .unwrap();
+    vhdx.flush().await.unwrap();
+    assert!(block_has_file_offset(&vhdx, 0));
+    assert_eq!(vhdx.file.deallocated_ranges(), []);
+}
+
 #[async_test]
 async fn trim_full_block_make_transparent(driver: DefaultDriver) {
     let vhdx = create_and_write_block(format::GB1, 0, &driver).await;

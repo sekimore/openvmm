@@ -713,4 +713,97 @@ mod tests {
             "neighbor block changed after write-after-trim"
         );
     }
+
+    /// On Linux, unmapped blocks are punched out of the file once the BAT
+    /// change is flushed, so the host file uses less space.
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn unmap_deallocates_file_space(driver: DefaultDriver) {
+        use std::os::unix::fs::MetadataExt;
+
+        const BLOCK: usize = 1024 * 1024;
+        const BLOCK_SECTORS: u64 = (BLOCK / 512) as u64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vhdx");
+        let layer = create_and_open_layer_with_params(
+            &path,
+            &driver,
+            vhdx::CreateParams {
+                disk_size: 8 * BLOCK as u64,
+                block_size: BLOCK as u32,
+                logical_sector_size: 512,
+                physical_sector_size: 512,
+                ..Default::default()
+            },
+        )
+        .await;
+        let disk = wrap_in_layered_disk(layer).await;
+        let allocated = || std::fs::metadata(&path).unwrap().blocks() * 512;
+
+        let mem = GuestMemory::allocate(4 * BLOCK);
+        mem.write_at(0, &vec![0x5A; 4 * BLOCK]).unwrap();
+        disk.write_vectored(
+            &OwnedRequestBuffers::linear(0, 4 * BLOCK, false).buffer(&mem),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        disk.sync_cache().await.unwrap();
+        let before = allocated();
+
+        disk.unmap(BLOCK_SECTORS, 2 * BLOCK_SECTORS, false)
+            .await
+            .unwrap();
+        disk.sync_cache().await.unwrap();
+        let after = allocated();
+        // Skip the space check on file systems that cannot punch holes.
+        let probe = std::fs::File::options().write(true).open(&path).unwrap();
+        if pal::unix::fs::punch_hole(&probe, probe.metadata().unwrap().len(), 1)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::Unsupported)
+        {
+            return;
+        }
+        assert!(
+            after + 2 * BLOCK as u64 <= before,
+            "unmap freed less than two blocks: {before} -> {after} bytes"
+        );
+
+        mem.fill_at(0, 0xFF, 4 * BLOCK).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, 4 * BLOCK, true).buffer(&mem),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut contents = vec![0; 4 * BLOCK];
+        mem.read_at(0, &mut contents).unwrap();
+        assert!(contents[..BLOCK].iter().all(|&b| b == 0x5A));
+        assert!(contents[BLOCK..3 * BLOCK].iter().all(|&b| b == 0));
+        assert!(contents[3 * BLOCK..].iter().all(|&b| b == 0x5A));
+
+        // Writing to the unmapped blocks again reuses or extends the file
+        // and reads back correctly.
+        mem.fill_at(0, 0x6B, 2 * BLOCK).unwrap();
+        disk.write_vectored(
+            &OwnedRequestBuffers::linear(0, 2 * BLOCK, false).buffer(&mem),
+            BLOCK_SECTORS,
+            false,
+        )
+        .await
+        .unwrap();
+        disk.sync_cache().await.unwrap();
+        mem.fill_at(0, 0xFF, 4 * BLOCK).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, 4 * BLOCK, true).buffer(&mem),
+            0,
+        )
+        .await
+        .unwrap();
+        mem.read_at(0, &mut contents).unwrap();
+        assert!(contents[..BLOCK].iter().all(|&b| b == 0x5A));
+        assert!(contents[BLOCK..3 * BLOCK].iter().all(|&b| b == 0x6B));
+        assert!(contents[3 * BLOCK..].iter().all(|&b| b == 0x5A));
+    }
 }

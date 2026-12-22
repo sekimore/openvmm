@@ -904,6 +904,10 @@ impl<F: AsyncFile> VhdxFile<F> {
 
         // Now that the WAL is durable, promote entries committed at or
         // before this generation. Their BAT changes are crash-safe.
+        //
+        // Soft anchors are marked at once, with no await in between, so a
+        // concurrent trim always finds the anchor either deferred or marked.
+        let mut released = Vec::new();
         for (block_number, file_offset, size, anchor) in
             self.deferred_releases.drain_committed(flush_gen)
         {
@@ -912,12 +916,53 @@ impl<F: AsyncFile> VhdxFile<F> {
                     .free_space
                     .mark_trimmed_block(block_number, file_offset, size);
             } else {
-                self.free_space.release(file_offset, size);
+                released.push((file_offset, size));
             }
+        }
+
+        // No BAT entry references the released space any more, and the
+        // allocator cannot hand it out until it is released below, so its
+        // storage can be returned to the file system first. Soft-anchored
+        // space is left alone, since it may be reclaimed with its contents.
+        // This only saves space, so a failure is not fatal.
+        for (file_offset, len) in coalesce_ranges(
+            released
+                .iter()
+                .map(|&(file_offset, size)| (file_offset, size as u64)),
+        ) {
+            if let Err(err) = self.file.deallocate_range(file_offset, len).await {
+                tracing::warn!(
+                    error = &err as &dyn std::error::Error,
+                    file_offset,
+                    len,
+                    "failed to deallocate released space"
+                );
+            }
+        }
+
+        for (file_offset, size) in released {
+            self.free_space.release(file_offset, size);
         }
 
         Ok(())
     }
+}
+
+/// Sorts byte ranges, given as `(offset, length)`, and merges ranges that
+/// touch or overlap.
+fn coalesce_ranges(ranges: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<_> = ranges.collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (offset, len) in ranges {
+        match merged.last_mut() {
+            Some((last_offset, last_len)) if *last_offset + *last_len >= offset => {
+                *last_len = (*last_len).max(offset + len - *last_offset);
+            }
+            _ => merged.push((offset, len)),
+        }
+    }
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -998,5 +1043,19 @@ impl<F: AsyncFile> Drop for WriteIoGuard<'_, F> {
     fn drop(&mut self) {
         self.vhdx.abort_write_sync(&self.tfp_records);
         // Refcounts are decremented when self.bat_guard drops.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coalesce_ranges;
+
+    #[test]
+    fn coalesce_ranges_merges_adjacent_and_overlapping() {
+        assert_eq!(coalesce_ranges([].into_iter()), []);
+        assert_eq!(
+            coalesce_ranges([(8, 2), (0, 2), (2, 2), (5, 2), (6, 1)].into_iter()),
+            [(0, 4), (5, 2), (8, 2)]
+        );
     }
 }

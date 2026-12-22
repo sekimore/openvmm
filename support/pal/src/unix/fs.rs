@@ -30,6 +30,55 @@ pub fn reflink(source: &File, destination: &File) -> io::Result<()> {
     }
 }
 
+/// Deallocates `len` bytes of `file` starting at `offset`, keeping the file
+/// size, so that the range reads back as zeroes.
+///
+/// Partial filesystem blocks at either end of the range are zeroed rather
+/// than deallocated. Fails with `EOPNOTSUPP` if the filesystem cannot punch
+/// holes, and with [`io::ErrorKind::Unsupported`] on platforms other than
+/// Linux.
+pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    cfg_select! {
+        target_os = "linux" => {
+            use std::os::fd::AsRawFd;
+
+            if len == 0 {
+                return Ok(());
+            }
+            let invalid = || {
+                io::Error::new(io::ErrorKind::InvalidInput, "hole range exceeds i64")
+            };
+            let start = libc::off_t::try_from(offset).map_err(|_| invalid())?;
+            let length = libc::off_t::try_from(len).map_err(|_| invalid())?;
+            start.checked_add(length).ok_or_else(invalid)?;
+            super::while_eintr(|| {
+                // SAFETY: The descriptor is live and fallocate references no
+                // memory buffers.
+                let result = unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        start,
+                        length,
+                    )
+                };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            })
+        }
+        _ => {
+            let _ = (file, offset, len);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hole punching is unsupported on this platform",
+            ))
+        }
+    }
+}
+
 /// Finds the next data extent at or after `offset`.
 pub fn seek_data(file: &File, offset: u64) -> io::Result<Option<u64>> {
     seek_sparse(file, offset, libc::SEEK_DATA)
@@ -179,6 +228,66 @@ mod tests {
                 .iter()
                 .any(|&(start, end)| start <= SECOND_DATA_OFFSET && SECOND_DATA_OFFSET < end)
         );
+    }
+
+    fn punch_hole_is_unsupported(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::Unsupported
+            || has_raw_error(error, &[libc::EOPNOTSUPP, libc::ENOSYS])
+    }
+
+    #[test]
+    fn test_punch_hole_zeroes_and_deallocates_the_range() {
+        const BLOCK: usize = 64 * 1024;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.path().join("file"))
+            .unwrap();
+        file.write_all(&vec![0xa5; 4 * BLOCK]).unwrap();
+        file.sync_all().unwrap();
+        let blocks_before = blocks(&file);
+
+        if let Err(error) = punch_hole(&file, BLOCK as u64, 2 * BLOCK as u64) {
+            assert!(
+                punch_hole_is_unsupported(&error),
+                "punch_hole failed unexpectedly: {error}"
+            );
+            return;
+        }
+        file.sync_all().unwrap();
+
+        assert_eq!(file.metadata().unwrap().len(), 4 * BLOCK as u64);
+        let mut contents = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut contents).unwrap();
+        assert!(contents[..BLOCK].iter().all(|&b| b == 0xa5));
+        assert!(contents[BLOCK..3 * BLOCK].iter().all(|&b| b == 0));
+        assert!(contents[3 * BLOCK..].iter().all(|&b| b == 0xa5));
+        let blocks_after = blocks(&file);
+        assert!(
+            blocks_after < blocks_before,
+            "allocation did not shrink: {blocks_before} -> {blocks_after} blocks"
+        );
+    }
+
+    #[test]
+    fn test_punch_hole_rejects_ranges_above_i64_max() {
+        let file = tempfile::tempfile().unwrap();
+        for (offset, len) in [(i64::MAX as u64 + 1, 1), (i64::MAX as u64, 1)] {
+            match punch_hole(&file, offset, len) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) if punch_hole_is_unsupported(&error) => {}
+                r => panic!("unexpected result for {offset:#x}+{len:#x}: {r:?}"),
+            }
+        }
+    }
+
+    fn blocks(file: &File) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().unwrap().blocks()
     }
 
     #[test]

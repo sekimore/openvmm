@@ -110,6 +110,7 @@ pub struct InMemoryFile {
 
 struct InMemoryFileInner {
     data: Vec<u8>,
+    deallocated: Vec<(u64, u64)>,
 }
 
 impl InMemoryFile {
@@ -118,6 +119,7 @@ impl InMemoryFile {
         Self {
             inner: Mutex::new(InMemoryFileInner {
                 data: vec![0u8; size as usize],
+                deallocated: Vec::new(),
             }),
             interceptor: None,
         }
@@ -128,9 +130,16 @@ impl InMemoryFile {
         Self {
             inner: Mutex::new(InMemoryFileInner {
                 data: vec![0u8; size as usize],
+                deallocated: Vec::new(),
             }),
             interceptor: Some(interceptor),
         }
+    }
+
+    /// Returns the `(offset, length)` ranges passed to
+    /// [`AsyncFile::deallocate_range`], in call order.
+    pub fn deallocated_ranges(&self) -> Vec<(u64, u64)> {
+        self.inner.lock().deallocated.clone()
     }
 
     /// Returns a clone of the current file contents.
@@ -141,7 +150,10 @@ impl InMemoryFile {
     /// Create an `InMemoryFile` from existing data (e.g. a snapshot).
     pub fn from_snapshot(data: Vec<u8>) -> InMemoryFile {
         InMemoryFile {
-            inner: Mutex::new(InMemoryFileInner { data }),
+            inner: Mutex::new(InMemoryFileInner {
+                data,
+                deallocated: Vec::new(),
+            }),
             interceptor: None,
         }
     }
@@ -220,6 +232,16 @@ impl AsyncFile for InMemoryFile {
         }
         let mut inner = self.inner.lock();
         inner.data.resize(size as usize, 0);
+        Ok(())
+    }
+
+    /// Records the range and zeroes it, as a punched hole would read back.
+    async fn deallocate_range(&self, offset: u64, len: u64) -> Result<(), std::io::Error> {
+        let mut inner = self.inner.lock();
+        inner.deallocated.push((offset, len));
+        let end = ((offset + len) as usize).min(inner.data.len());
+        let start = (offset as usize).min(end);
+        inner.data[start..end].fill(0);
         Ok(())
     }
 }
@@ -730,6 +752,21 @@ impl AsyncFile for CrashTestFile {
         // File size changes are immediately durable (metadata is sync).
         inner.volatile.resize(size as usize, 0);
         inner.durable.resize(size as usize, 0);
+        Ok(())
+    }
+
+    /// Zeroes the range in both states: a punched hole may become durable
+    /// before the next flush.
+    async fn deallocate_range(&self, offset: u64, len: u64) -> Result<(), std::io::Error> {
+        let mut inner = self.inner.lock();
+        let CrashTestFileInner {
+            durable, volatile, ..
+        } = &mut *inner;
+        for data in [durable, volatile] {
+            let end = ((offset + len) as usize).min(data.len());
+            let start = (offset as usize).min(end);
+            data[start..end].fill(0);
+        }
         Ok(())
     }
 }

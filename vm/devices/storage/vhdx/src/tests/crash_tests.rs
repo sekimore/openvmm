@@ -1198,3 +1198,47 @@ async fn deferred_trim_flush_write_flush_reopen(driver: DefaultDriver) {
         "block 0 should have new data after trim+write+flush cycle"
     );
 }
+
+/// Trim a block to Zero and flush, so its space is deallocated, then crash.
+/// On reopen the trimmed block reads as zero and its neighbors keep their
+/// data, including a block written to reused space after the trim.
+#[async_test]
+async fn trim_deallocate_then_crash(driver: DefaultDriver) {
+    let (mem_file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let snapshot = mem_file.snapshot();
+
+    let crash_file = CrashTestFile::from_durable(snapshot);
+    let vhdx = VhdxFile::open(crash_file).writable(&driver).await.unwrap();
+    let block_size = vhdx.block_size as u64;
+
+    for (block, value) in [(0, 0x11), (1, 0x22), (2, 0x33)] {
+        write_pattern(&vhdx, block * block_size, block_size as usize, value).await;
+    }
+    vhdx.flush().await.unwrap();
+
+    let trim_req =
+        crate::trim::TrimRequest::new(crate::trim::TrimMode::Zero, block_size, block_size);
+    vhdx.trim(trim_req).await.unwrap();
+    vhdx.flush().await.unwrap();
+
+    // Block 3 may reuse the deallocated space.
+    write_pattern(&vhdx, 3 * block_size, block_size as usize, 0x44).await;
+    vhdx.flush().await.unwrap();
+
+    let durable = vhdx.file.durable_snapshot();
+    vhdx.abort().await;
+
+    let recovered = InMemoryFile::from_snapshot(durable);
+    let vhdx2 = VhdxFile::open(recovered)
+        .allow_replay(true)
+        .read_only()
+        .await
+        .unwrap();
+    for (block, value) in [(0, 0x11), (1, 0), (2, 0x33), (3, 0x44)] {
+        let buf = read_pattern(&vhdx2, block * block_size, block_size as usize).await;
+        assert!(
+            buf.iter().all(|&b| b == value),
+            "block {block} should read {value:#x} after crash"
+        );
+    }
+}

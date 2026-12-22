@@ -58,6 +58,8 @@ pub struct FileDisk {
     metadata: Metadata,
     sector_shift: u32,
     aligned_buffers: bool,
+    /// The unmap granularity in sectors, or zero if unmap is ignored.
+    unmap_sectors: u32,
 }
 
 #[derive(Debug, Inspect)]
@@ -98,6 +100,11 @@ impl std::os::windows::io::AsHandle for FileDisk {
 }
 
 impl FileDisk {
+    /// Opens a raw disk image file.
+    ///
+    /// If the disk is writable and the file system can deallocate ranges of
+    /// the file, guest unmaps deallocate the unmapped range, which then reads
+    /// back as zeroes. On Windows this marks the file sparse.
     pub fn open(file: fs::File, read_only: bool) -> Result<Self, std::io::Error> {
         let metadata = Metadata {
             disk_size: file.metadata()?.len(),
@@ -105,7 +112,13 @@ impl FileDisk {
             physical_sector_size: 4096,
             read_only,
         };
-        Ok(Self::with_metadata(file, metadata))
+        let mut disk = Self::with_metadata(file, metadata);
+        if !read_only {
+            if let Some(granularity) = enable_deallocation(&disk.file) {
+                disk.unmap_sectors = (granularity >> disk.sector_shift).max(1);
+            }
+        }
+        Ok(disk)
     }
 
     /// Opens the disk using the specified metadata.
@@ -113,6 +126,8 @@ impl FileDisk {
     /// This ensures that no metadata queries are made to the file, which may be
     /// appropriate if this is wrapped in another disk implementation that
     /// retrieves metadata in another way.
+    ///
+    /// Unmap is ignored, since the file may not be a plain disk image.
     pub fn with_metadata(file: fs::File, metadata: Metadata) -> Self {
         assert!(metadata.sector_size.is_power_of_two());
         assert!(metadata.sector_size >= 512);
@@ -122,6 +137,7 @@ impl FileDisk {
             metadata,
             sector_shift,
             aligned_buffers: false,
+            unmap_sectors: 0,
         }
     }
 
@@ -154,6 +170,72 @@ impl FileDisk {
 
     pub fn into_inner(self) -> fs::File {
         Arc::try_unwrap(self.file).expect("no outstanding IOs")
+    }
+}
+
+/// Prepares `file` so that [`deallocate`] frees file system space, and returns
+/// the allocation granularity in bytes. Returns `None` if the file system
+/// cannot deallocate ranges of the file.
+fn enable_deallocation(file: &fs::File) -> Option<u32> {
+    cfg_select! {
+        windows => {
+            // Without the sparse attribute, FSCTL_SET_ZERO_DATA writes zeroes
+            // instead of freeing clusters. NTFS allocates sparse files in
+            // 16-cluster units, which is 64 KiB with the default 4 KiB
+            // clusters; smaller unmaps are zeroed but free nothing.
+            match pal::windows::fs::sparse::set_sparse(file) {
+                Ok(()) => Some(64 * 1024),
+                Err(err) => {
+                    tracing::debug!(
+                        error = &err as &dyn std::error::Error,
+                        "cannot mark the file sparse; unmap will be ignored"
+                    );
+                    None
+                }
+            }
+        }
+        target_os = "linux" => {
+            use std::os::unix::fs::MetadataExt;
+
+            // Punching a hole past the end of the file with KEEP_SIZE is a
+            // no-op that fails only if the file system cannot punch holes.
+            let probe = file.metadata().and_then(|metadata| {
+                pal::unix::fs::punch_hole(file, metadata.size(), 1)?;
+                Ok(metadata.blksize())
+            });
+            match probe {
+                Ok(block_size) => Some(block_size.try_into().unwrap_or(u32::MAX)),
+                Err(err) => {
+                    tracing::debug!(
+                        error = &err as &dyn std::error::Error,
+                        "file does not support punching holes; unmap will be ignored"
+                    );
+                    None
+                }
+            }
+        }
+        _ => {
+            let _ = file;
+            None
+        }
+    }
+}
+
+/// Deallocates `len` bytes of `file` at `offset`. The range reads back as
+/// zeroes afterwards.
+fn deallocate(file: &fs::File, offset: u64, len: u64) -> std::io::Result<()> {
+    cfg_select! {
+        windows => {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            pal::windows::fs::sparse::zero_range(file, offset, end)
+        }
+        target_os = "linux" => pal::unix::fs::punch_hole(file, offset, len),
+        _ => {
+            let _ = (file, offset, len);
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 }
 
@@ -288,8 +370,8 @@ impl DiskIo for FileDisk {
         count: u64,
         _block_level_only: bool,
     ) -> Result<(), DiskError> {
-        // Range first, then read-only, as in `write`. The unmap itself is
-        // ignored, but a read-only disk never reports one as done.
+        // Range first, then read-only, as in `write`. Even when the unmap
+        // itself is ignored, a read-only disk never reports one as done.
         if sector
             .checked_add(count)
             .is_none_or(|end| end > self.sector_count())
@@ -299,11 +381,31 @@ impl DiskIo for FileDisk {
         if self.metadata.read_only {
             return Err(DiskError::ReadOnly);
         }
-        Ok(())
+        if self.unmap_sectors == 0 || count == 0 {
+            return Ok(());
+        }
+        // Errors must be returned: `unmap_behavior` reports `Zeroes`, so the
+        // guest may rely on the range reading back as zero.
+        let file = self.file.clone();
+        let offset = sector << self.sector_shift;
+        let len = count << self.sector_shift;
+        unblock(move || deallocate(&file, offset, len))
+            .await
+            .map_err(DiskError::Io)
     }
 
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
-        disk_backend::UnmapBehavior::Ignored
+        if self.unmap_sectors == 0 {
+            disk_backend::UnmapBehavior::Ignored
+        } else {
+            // Both FSCTL_SET_ZERO_DATA and fallocate(PUNCH_HOLE) zero the
+            // parts of the range they cannot deallocate.
+            disk_backend::UnmapBehavior::Zeroes
+        }
+    }
+
+    fn optimal_unmap_sectors(&self) -> u32 {
+        self.unmap_sectors.max(1)
     }
 }
 
@@ -314,6 +416,7 @@ mod tests {
     use disk_backend::Disk;
     use disk_backend::DiskError;
     use disk_backend::DiskIo;
+    use disk_backend::UnmapBehavior;
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
@@ -455,6 +558,131 @@ mod tests {
         assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
         let r = disk.unmap(1, u64::MAX, false).await;
         assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    /// Returns the space the file system has allocated for `file`, in bytes.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn allocated_bytes(file: &std::fs::File) -> u64 {
+        cfg_select! {
+            windows => pal::windows::fs::sparse::allocation_size(file).unwrap(),
+            _ => {
+                use std::os::unix::fs::MetadataExt;
+                file.metadata().unwrap().blocks() * 512
+            }
+        }
+    }
+
+    /// Unmapping a range deallocates it in the file. The range reads back as
+    /// zeroes, and its neighbors keep their data.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[async_test]
+    async fn unmap_deallocates_the_range() {
+        const CHUNK: usize = 256 * 1024;
+        const CHUNK_SECTORS: u64 = (CHUNK / SECTOR_SIZE) as u64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("disk.raw"))
+            .unwrap();
+        file.set_len(4 * CHUNK as u64).unwrap();
+        let control = file.try_clone().unwrap();
+        let disk = Disk::new(FileDisk::open(file, false).unwrap()).unwrap();
+        if disk.unmap_behavior() == UnmapBehavior::Ignored {
+            // The file system cannot deallocate ranges of files.
+            return;
+        }
+        assert_eq!(disk.unmap_behavior(), UnmapBehavior::Zeroes);
+        assert!(disk.optimal_unmap_sectors() >= 1);
+
+        let mem = GuestMemory::allocate(4 * CHUNK);
+        mem.write_at(0, &vec![0x5a; 4 * CHUNK]).unwrap();
+        disk.write_vectored(
+            &OwnedRequestBuffers::linear(0, 4 * CHUNK, false).buffer(&mem),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        disk.sync_cache().await.unwrap();
+        let before = allocated_bytes(&control);
+
+        disk.unmap(CHUNK_SECTORS, 2 * CHUNK_SECTORS, false)
+            .await
+            .unwrap();
+        disk.sync_cache().await.unwrap();
+        let after = allocated_bytes(&control);
+        assert!(
+            after + CHUNK as u64 <= before,
+            "unmap freed too little: {before} -> {after} bytes"
+        );
+        assert_eq!(control.metadata().unwrap().len(), 4 * CHUNK as u64);
+
+        mem.fill_at(0, 0xff, 4 * CHUNK).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, 4 * CHUNK, true).buffer(&mem),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut contents = vec![0; 4 * CHUNK];
+        mem.read_at(0, &mut contents).unwrap();
+        assert!(contents[..CHUNK].iter().all(|&b| b == 0x5a));
+        assert!(contents[CHUNK..3 * CHUNK].iter().all(|&b| b == 0));
+        assert!(contents[3 * CHUNK..].iter().all(|&b| b == 0x5a));
+    }
+
+    /// An unmap that is not aligned to the file system's allocation unit
+    /// still reads back as zeroes, without touching the adjacent sectors.
+    #[async_test]
+    async fn unaligned_unmap_reads_back_zero() {
+        let disk = file_disk();
+        if disk.unmap_behavior() == UnmapBehavior::Ignored {
+            return;
+        }
+        let mem = GuestMemory::allocate(4 * SECTOR_SIZE);
+        mem.write_at(0, &[0x5a; 4 * SECTOR_SIZE]).unwrap();
+        let buffers = OwnedRequestBuffers::linear(0, 4 * SECTOR_SIZE, false);
+        disk.write_vectored(&buffers.buffer(&mem), 7, false)
+            .await
+            .unwrap();
+        disk.unmap(8, 2, false).await.unwrap();
+
+        mem.fill_at(0, 0xff, 4 * SECTOR_SIZE).unwrap();
+        let buffers = OwnedRequestBuffers::linear(0, 4 * SECTOR_SIZE, true);
+        disk.read_vectored(&buffers.buffer(&mem), 7).await.unwrap();
+        let mut contents = [0; 4 * SECTOR_SIZE];
+        mem.read_at(0, &mut contents).unwrap();
+        assert!(contents[..SECTOR_SIZE].iter().all(|&b| b == 0x5a));
+        assert!(
+            contents[SECTOR_SIZE..3 * SECTOR_SIZE]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(contents[3 * SECTOR_SIZE..].iter().all(|&b| b == 0x5a));
+    }
+
+    /// Read-only disks, and disks opened with explicit metadata (which may
+    /// sit inside another format), do not offer unmap.
+    #[test]
+    fn unmap_is_ignored_unless_opened_writable_as_raw() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let read_only = FileDisk::open(file.try_clone().unwrap(), true).unwrap();
+        assert_eq!(read_only.unmap_behavior(), UnmapBehavior::Ignored);
+        let with_metadata = FileDisk::with_metadata(
+            file,
+            Metadata {
+                disk_size: DISK_SIZE,
+                sector_size: 512,
+                physical_sector_size: 512,
+                read_only: false,
+            },
+        );
+        assert_eq!(with_metadata.unmap_behavior(), UnmapBehavior::Ignored);
+        assert_eq!(with_metadata.optimal_unmap_sectors(), 1);
     }
 
     #[async_test]
