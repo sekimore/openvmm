@@ -72,6 +72,7 @@ pub enum GuestMemoryOperation {
     Lock,
     Subrange,
     Probe,
+    Discard,
 }
 
 impl core::fmt::Display for GuestMemoryOperation {
@@ -84,6 +85,7 @@ impl core::fmt::Display for GuestMemoryOperation {
             GuestMemoryOperation::Lock => "lock",
             GuestMemoryOperation::Subrange => "subrange",
             GuestMemoryOperation::Probe => "probe",
+            GuestMemoryOperation::Discard => "discard",
         })
     }
 }
