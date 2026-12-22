@@ -1,0 +1,45 @@
+# Builds openvmm.exe for x86_64 Windows from this fork's integration branch.
+# Upstream CI needs self-hosted runners; this uses a GitHub-hosted one.
+name: sekimore windows build
+on:
+  push:
+    branches:
+    - sekimore/win-build
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  openvmm:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - name: rust toolchain
+      shell: pwsh
+      run: |
+        rustup toolchain install 1.97 --profile minimal
+        rustup default 1.97
+    - name: protoc
+      shell: pwsh
+      run: |
+        $d = "$env:RUNNER_TEMP\protoc"
+        Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v27.1/protoc-27.1-win64.zip -OutFile "$d.zip"
+        Expand-Archive "$d.zip" -DestinationPath $d
+        New-Item -ItemType Directory -Force .packages\Google.Protobuf.Tools\tools | Out-Null
+        Copy-Item "$d\bin\protoc.exe" .packages\Google.Protobuf.Tools\tools\protoc.exe
+        Copy-Item -Recurse "$d\include" .packages\Google.Protobuf.Tools\tools\include
+    - name: build
+      shell: pwsh
+      run: cargo build --release -p openvmm --target x86_64-pc-windows-msvc
+    - name: version
+      shell: pwsh
+      run: |
+        git rev-parse HEAD | Out-File -Encoding ascii target\x86_64-pc-windows-msvc\release\COMMIT.txt
+        Get-FileHash target\x86_64-pc-windows-msvc\release\openvmm.exe
+    - uses: actions/upload-artifact@v4
+      with:
+        name: x64-windows-openvmm-sekimore
+        path: |
+          target/x86_64-pc-windows-msvc/release/openvmm.exe
+          target/x86_64-pc-windows-msvc/release/openvmm.pdb
+          target/x86_64-pc-windows-msvc/release/COMMIT.txt
