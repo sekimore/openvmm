@@ -865,7 +865,7 @@ impl ConnectionManager {
                     ?key,
                     "failed to shutdown connection"
                 );
-
+                self.remove_connection(&key);
                 PendingFutures::simple_rx(RxReady::SendReset(key))
             } else if conn.send_shutdown && conn.receive_shutdown && conn.is_recv_buf_empty() {
                 // Both sides have shutdown and all buffered data has been forwarded, so we can
@@ -989,6 +989,7 @@ impl ConnectionManager {
                     ?id,
                     "failed to write buffered data to host socket on write ready"
                 );
+                self.remove_connection(&id.key);
                 PendingFutures::simple_rx(RxReady::SendReset(id.key))
             }
         }
