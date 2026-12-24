@@ -2114,6 +2114,55 @@ async fn guest_send_exercises_ring_buffer_inner(
     );
 }
 
+/// The host peer goes away while guest data is buffered in the device. The
+/// failed flush on write ready must reset the connection toward the guest and
+/// remove it, and the device must keep serving other connections.
+#[async_test]
+async fn host_close_with_buffered_guest_data_resets_connection(driver: DefaultDriver) {
+    let tmp_dir = tempfile::tempdir_in(".").unwrap();
+    let mut harness = TestHarness::new(&driver, tmp_dir);
+    let mut listener = harness.create_port_listener(5051);
+    harness.enable().await;
+    let stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5051)
+        .await;
+
+    // Send more than the socket buffer holds, so the rest stays buffered in the
+    // device until the socket is writable again.
+    const CHUNK_SIZE: usize = 1024;
+    for _ in 0..128 {
+        let header = harness.guest_header(1024, 5051, Operation::RW, CHUNK_SIZE as u32, 0);
+        harness.next_tx_desc = 0;
+        harness.next_data_offset = DATA_BASE;
+        harness.post_tx_packet(&header, &[0x5a; CHUNK_SIZE]);
+        harness.wait_for_tx_used().await;
+    }
+    let (_, gpa) = harness.post_rx_buffer(HDR_SIZE + 4096);
+    harness.wait_for_rx_used().await;
+    let hdr = harness.read_header(gpa);
+    assert_eq!(Operation(hdr.op), Operation::CREDIT_UPDATE);
+    assert!(
+        hdr.fwd_cnt < 128 * CHUNK_SIZE as u32,
+        "some data should have been buffered"
+    );
+
+    // The host closes without reading: the buffered data can no longer be
+    // written, and the device must answer with a reset.
+    drop(stream);
+    let (_, gpa) = harness.post_rx_buffer(HDR_SIZE + 4096);
+    harness.wait_for_rx_used().await;
+    let hdr = harness.read_header(gpa);
+    let (op, src_port, dst_port) = (hdr.op, hdr.src_port, hdr.dst_port);
+    assert_eq!(Operation(op), Operation::RST);
+    assert_eq!((src_port, dst_port), (5051, 1024));
+
+    // The device keeps working.
+    harness.next_data_offset = DATA_BASE + 0x10000;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1025, 5051)
+        .await;
+}
+
 /// Host sends data to the guest through an established connection.
 #[async_test]
 async fn host_send_respects_credit(driver: DefaultDriver) {
