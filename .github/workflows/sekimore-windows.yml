@@ -1,5 +1,5 @@
-# Builds openvmm.exe for x86_64 Windows from this fork's integration branch.
-# Upstream CI needs self-hosted runners; this uses a GitHub-hosted one.
+# Builds openvmm.exe for x86_64 and aarch64 Windows from this fork's integration branch.
+# Upstream CI needs self-hosted runners; this uses GitHub-hosted ones.
 name: sekimore windows build
 on:
   push:
@@ -10,18 +10,39 @@ permissions:
   contents: read
 jobs:
   openvmm:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: windows-latest
+          target: x86_64-pc-windows-msvc
+          artifact: x64-windows-openvmm-sekimore
+        - runner: windows-11-arm
+          target: aarch64-pc-windows-msvc
+          artifact: aarch64-windows-openvmm-sekimore
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      OUT: target\${{ matrix.target }}\release
     steps:
     - uses: actions/checkout@v4
     - name: rust toolchain
       shell: pwsh
       run: |
-        rustup toolchain install 1.97 --profile minimal
+        if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+          # windows-11-arm may lack rustup: the official installer for this host
+          $a = @{ X64 = 'x86_64'; Arm64 = 'aarch64' }["$([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"]
+          Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$a-pc-windows-msvc/rustup-init.exe" -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+          & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain none
+          "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+        }
+        rustup toolchain install 1.97 --profile minimal --target ${{ matrix.target }}
         rustup default 1.97
     - name: protoc
       shell: pwsh
       run: |
+        # no Windows arm64 protoc release: the win64 one runs under emulation on arm64
         $d = "$env:RUNNER_TEMP\protoc"
         Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v27.1/protoc-27.1-win64.zip -OutFile "$d.zip"
         Expand-Archive "$d.zip" -DestinationPath $d
@@ -30,18 +51,31 @@ jobs:
         Copy-Item -Recurse "$d\include" .packages\Google.Protobuf.Tools\tools\include
     - name: build
       shell: pwsh
-      run: cargo build --release -p openvmm --target x86_64-pc-windows-msvc
+      run: cargo build --release -p openvmm --target ${{ matrix.target }}
     - name: version
       shell: pwsh
       run: |
-        git rev-parse HEAD | Out-File -Encoding ascii target\x86_64-pc-windows-msvc\release\COMMIT.txt
-        Copy-Item LICENSE target\x86_64-pc-windows-msvc\release\LICENSE
-        Get-FileHash target\x86_64-pc-windows-msvc\release\openvmm.exe
+        git rev-parse HEAD | Out-File -Encoding ascii "$env:OUT\COMMIT.txt"
+        Copy-Item LICENSE "$env:OUT\LICENSE"
+        Get-FileHash "$env:OUT\openvmm.exe"
+    - name: smoke
+      shell: pwsh
+      run: |
+        # the flags spike/win-cable (sekimore/sekimore-vm) passes; it stops on a build without them
+        $exe = "$env:OUT\openvmm.exe"
+        & $exe --version
+        $help = & $exe --help | Out-String
+        $missing = @('--uefi', '--com1', '--pcie-root-complex', '--pcie-root-port', '--virtio-blk', '--virtio-net',
+          '--virtio-vsock-path', '--virtio-vsock-bus', '--virtio-balloon', '--no-vmbus', '--guest-shutdown-action') |
+          Where-Object { $help -notmatch [regex]::Escape($_) }
+        if ($help -notmatch '(?m)^\s*-k\b') { $missing += '-k' }
+        if ($missing) { Write-Error "openvmm.exe --help lacks: $($missing -join ' ')"; exit 1 }
+        "--help lists every flag the kit uses"
     - uses: actions/upload-artifact@v4
       with:
-        name: x64-windows-openvmm-sekimore
+        name: ${{ matrix.artifact }}
         path: |
-          target/x86_64-pc-windows-msvc/release/openvmm.exe
-          target/x86_64-pc-windows-msvc/release/openvmm.pdb
-          target/x86_64-pc-windows-msvc/release/COMMIT.txt
-          target/x86_64-pc-windows-msvc/release/LICENSE
+          target/${{ matrix.target }}/release/openvmm.exe
+          target/${{ matrix.target }}/release/openvmm.pdb
+          target/${{ matrix.target }}/release/COMMIT.txt
+          target/${{ matrix.target }}/release/LICENSE
